@@ -155,6 +155,72 @@ class Image_CipherToNoise:
         return rgb_u8_to_tensor(out) + (int(out_w), int(out_h))
 
 
+class MultiImage_CipherToNoise:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE",),
+                "passphrase": ("STRING", {"multiline": False, "default": "", "password": True}),
+            },
+            "optional": {
+                "associated_data": ("STRING", {"multiline": False, "default": ""}),
+                "preserve_width": ("BOOLEAN", {"default": True}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "INT", "INT")
+    RETURN_NAMES = ("images", "out_width", "out_height")
+    FUNCTION = "run"
+    CATEGORY = CATEGORY
+
+    def run(self, images, passphrase, associated_data="", preserve_width=True):
+
+        result_images = []
+
+        for image in images:
+
+            image = image.unsqueeze(0)
+
+            # 1) Image -> bytes
+            rgb = tensor2rgb_u8(image)  # [H,W,3]
+            h, w, c = rgb.shape
+            plain = rgb.tobytes(order="C")  # len = h*w*3
+
+            # 2) Encrypt
+            salt, nonce, cipher = _encrypt(plain, passphrase, associated_data)
+
+            # 3) Build payload: header + salt + nonce + cipher
+            header = _build_header(h, w, 3, len(cipher), ver=1)
+            payload = header + salt + nonce + cipher
+            total = len(payload)
+
+            # 4) Decide output size (capacity = H*W*3 bytes). We enlarge height if needed.
+            if preserve_width and w > 0:
+                out_w = w
+                pixels = math.ceil(total / 3)
+                out_h = math.ceil(pixels / out_w)
+            else:
+                # make it near-square if free width
+                pixels = math.ceil(total / 3)
+                side = int(math.sqrt(pixels))
+                out_w = max(1, side)
+                out_h = math.ceil(pixels / out_w)
+            
+            # To make video saving easier, make the height an even number
+            if out_h % 2 != 0:
+                out_h += 1
+
+            # 5) Fill noise buffer
+            out = np.frombuffer(os.urandom(out_w * out_h * 3), dtype=np.uint8).copy()
+            out[:total] = np.frombuffer(payload, dtype=np.uint8)
+            out = out.reshape(out_h, out_w, 3)
+
+            result_images.append(rgb_u8_to_tensor(out)[0][0])
+
+        return torch.stack(result_images, dim=0), int(out_w), int(out_h)
+
+
 class Image_DecipherFromNoise:
     @classmethod
     def INPUT_TYPES(cls):
@@ -210,13 +276,81 @@ class Image_DecipherFromNoise:
         return rgb_u8_to_tensor(rgb)[0], f"Recovered {orig_w}x{orig_h} RGB image (v{ver})."
 
 
+class MultiImage_DecipherFromNoise:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE",),
+                "passphrase": ("STRING", {"multiline": False, "default": "", "password": True}),
+            },
+            "optional": {
+                "associated_data": ("STRING", {"multiline": False, "default": ""}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("images", "report")
+    FUNCTION = "run"
+    CATEGORY = CATEGORY
+
+    def run(self, images, passphrase, associated_data=""):
+
+        result_images = []
+
+        for image in images:
+            
+            image = image.unsqueeze(0)
+
+            # 1) Read raw bytes from noise image
+            arr = tensor2rgb_u8(image)  # [H,W,3]
+            raw = arr.reshape(-1).tobytes(order="C")
+
+            # 2) Parse header
+            if len(raw) < HEADER_SIZE + 16 + 12:
+                return (rgb_u8_to_tensor(np.zeros((1,1,3), dtype=np.uint8))[0],
+                        "[ImageCipher ERROR] Not enough data for header")
+            ver, orig_h, orig_w, orig_c, cipher_len = _parse_header(raw[:HEADER_SIZE])
+
+            # 3) Read salt, nonce, cipher
+            ofs = HEADER_SIZE
+            salt = raw[ofs:ofs+16]; ofs += 16
+            nonce = raw[ofs:ofs+12]; ofs += 12
+            end = ofs + cipher_len
+            if end > len(raw):
+                return (rgb_u8_to_tensor(np.zeros((1,1,3), dtype=np.uint8))[0],
+                        "[ImageCipher ERROR] Truncated payload")
+            cipher = raw[ofs:end]
+
+            # 4) Decrypt
+            try:
+                plain = _decrypt(salt, nonce, cipher, passphrase, associated_data)
+            except Exception as e:
+                return (rgb_u8_to_tensor(np.zeros((1,1,3), dtype=np.uint8))[0],
+                        f"[ImageCipher ERROR] {type(e).__name__}: {e}")
+
+            # 5) Rebuild original image
+            needed = orig_h * orig_w * orig_c
+            if len(plain) != needed or orig_c != 3:
+                return (rgb_u8_to_tensor(np.zeros((1,1,3), dtype=np.uint8))[0],
+                        "[ImageCipher ERROR] Invalid plaintext size/channels")
+            rgb = np.frombuffer(plain, dtype=np.uint8).reshape(orig_h, orig_w, 3)
+            result_images.append(rgb_u8_to_tensor(rgb)[0][0])
+
+        return torch.stack(result_images, dim=0), f"Recovered {orig_w}x{orig_h} RGB images (v{ver})."
+
+
 # ======== ComfyUI mappings ========
 NODE_CLASS_MAPPINGS = {
     "Image Cipher To Noise": Image_CipherToNoise,
     "Image Decipher From Noise": Image_DecipherFromNoise,
+    "Multi-Image Cipher To Noise": MultiImage_CipherToNoise,
+    "Multi-Image Decipher From Noise": MultiImage_DecipherFromNoise,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "Image Cipher To Noise": "EncryptMaster — Image Cipher → Noise (AES-GCM)",
     "Image Decipher From Noise": "EncryptMaster — Image Decipher ← Noise (AES-GCM)",
+    "Multi-Image Cipher To Noise": "EncryptMaster — Multi-Image Cipher → Noise (AES-GCM)",
+    "Multi-Image Decipher From Noise": "EncryptMaster — Multi-Image Decipher ← Noise (AES-GCM)",
 }
